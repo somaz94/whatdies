@@ -3,9 +3,11 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -15,13 +17,19 @@ import (
 func execute(t *testing.T, stdin string, args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
-	rootCmd.SetOut(&out)
-	rootCmd.SetErr(&out)
+	err := executeTo(&out, &out, stdin, args...)
+	return out.String(), err
+}
+
+// executeTo runs the root command with every flag reset, since they are package variables.
+func executeTo(stdout, stderr *bytes.Buffer, stdin string, args ...string) error {
+	rootCmd.SetOut(stdout)
+	rootCmd.SetErr(stderr)
 	rootCmd.SetIn(strings.NewReader(stdin))
 	rootCmd.SetArgs(args)
-	checkJSON, checkStateful, checkDir, checkColor, checkWidth, installClaude, installCodex, installProject, hookCodex = false, nil, "", "auto", 0, false, false, false, false
-	err := rootCmd.Execute()
-	return out.String(), err
+	checkJSON, checkStateful, checkDir, checkColor, checkWidth = false, nil, "", "auto", 0
+	installClaude, installCodex, installGemini, installProject, hookCodex, hookGemini = false, false, false, false, false, false
+	return rootCmd.Execute()
 }
 
 func code(err error) int {
@@ -124,36 +132,78 @@ func TestInstallAndUninstall(t *testing.T) {
 }
 
 func TestSettingsPaths(t *testing.T) {
-	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	t.Setenv("CODEX_HOME", "")
+	for _, env := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME"} {
+		t.Setenv(env, "")
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	defer func() { installClaude, installCodex, installProject = false, false, false }()
+	set := func(claude, codex, gemini, project bool) {
+		installClaude, installCodex, installGemini, installProject = claude, codex, gemini, project
+	}
+	defer set(false, false, false, false)
 	cases := []struct {
-		claude, codex, project bool
-		want                   string
+		claude, codex, gemini, project bool
+		agent, want                    string
 	}{
-		{true, false, false, filepath.Join(home, ".claude", "settings.json")},
-		{true, false, true, filepath.Join(".claude", "settings.json")},
-		{false, true, false, filepath.Join(home, ".codex", "hooks.json")},
-		{false, true, true, filepath.Join(".codex", "hooks.json")},
+		{true, false, false, false, "claude", filepath.Join(home, ".claude", "settings.json")},
+		{true, false, false, true, "claude", filepath.Join(".claude", "settings.json")},
+		{false, true, false, false, "codex", filepath.Join(home, ".codex", "hooks.json")},
+		{false, true, false, true, "codex", filepath.Join(".codex", "hooks.json")},
+		{false, false, true, false, "gemini", filepath.Join(home, ".gemini", "settings.json")},
+		{false, false, true, true, "gemini", filepath.Join(".gemini", "settings.json")},
 	}
 	for _, c := range cases {
-		installClaude, installCodex, installProject = c.claude, c.codex, c.project
-		codex, got, err := target(true)
-		if err != nil || got != c.want || codex != c.codex {
-			t.Errorf("%+v: got=%q codex=%v err=%v", c, got, codex, err)
+		set(c.claude, c.codex, c.gemini, c.project)
+		agent, got, err := target(true)
+		if err != nil || got != c.want || agent != c.agent {
+			t.Errorf("%+v: got=%q agent=%q err=%v", c, got, agent, err)
 		}
 	}
 	t.Setenv("CODEX_HOME", "/elsewhere")
-	installClaude, installCodex, installProject = false, true, false
+	t.Setenv("CLAUDE_CONFIG_DIR", "/claude-config")
+	set(false, true, false, false)
 	if _, got, _ := target(true); got != filepath.Join("/elsewhere", "hooks.json") {
 		t.Errorf("CODEX_HOME: %q", got)
 	}
-	for _, both := range [][2]bool{{false, false}, {true, true}} {
-		installClaude, installCodex = both[0], both[1]
-		if _, _, err := target(true); err == nil || !strings.Contains(err.Error(), "--claude or --codex") {
-			t.Errorf("%v: err=%v", both, err)
+	// GEMINI_CLI_HOME stands in for the home directory, so .gemini stays in the path.
+	t.Setenv("GEMINI_CLI_HOME", "/gemini-home")
+	set(false, false, true, false)
+	if _, got, _ := target(true); got != filepath.Join("/gemini-home", ".gemini", "settings.json") {
+		t.Errorf("GEMINI_CLI_HOME: %q", got)
+	}
+	set(false, false, true, true)
+	if _, got, _ := target(true); got != filepath.Join(".gemini", "settings.json") {
+		t.Errorf("GEMINI_CLI_HOME with --project: %q", got)
+	}
+	for _, named := range [][3]bool{{false, false, false}, {true, true, false}, {false, true, true}, {true, false, true}, {true, true, true}} {
+		set(named[0], named[1], named[2], false)
+		if _, _, err := target(true); err == nil || !strings.Contains(err.Error(), "--claude, --codex or --gemini") {
+			t.Errorf("%v: err=%v", named, err)
+		}
+	}
+}
+
+func TestWindowsRefusesOnlyTheShellHooks(t *testing.T) {
+	goos = "windows"
+	defer func() {
+		goos = runtime.GOOS
+		installClaude, installCodex, installGemini = false, false, false
+	}()
+	for _, c := range []struct {
+		claude, codex, gemini bool
+		refused               string
+	}{
+		{true, false, false, ""},
+		{false, true, false, "Codex runs hooks with PowerShell"},
+		{false, false, true, "Gemini CLI runs hooks with PowerShell"},
+	} {
+		installClaude, installCodex, installGemini = c.claude, c.codex, c.gemini
+		_, _, err := target(true)
+		if (c.refused == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.refused)) {
+			t.Errorf("%+v: err=%v", c, err)
+		}
+		if _, _, err := target(false); err != nil {
+			t.Errorf("%+v: uninstall must stay possible: %v", c, err)
 		}
 	}
 }
@@ -276,4 +326,100 @@ func TestWrapKeepsLongWordsAndShortWidthsWhole(t *testing.T) {
 	if got := (style{}).paint(red, "x"); got != "x" {
 		t.Fatalf("paint without colour: %q", got)
 	}
+}
+
+func TestInstallAndUninstallGemini(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("GEMINI_CLI_HOME", home)
+	var checked string
+	verifyGemini = func(_ context.Context, command string) error {
+		checked = command
+		return nil
+	}
+	defer func() { verifyGemini = install.VerifyGemini }()
+	out, err := execute(t, "", "install", "--gemini")
+	if !strings.Contains(checked, "hook --gemini") {
+		t.Fatalf("the bash check did not run: %q", checked)
+	}
+	if err != nil || !strings.Contains(out, "folders you trust") || !strings.Contains(out, "uninstall --gemini") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+	path := filepath.Join(home, ".gemini", "settings.json")
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "hook --gemini") || !strings.Contains(string(data), `"^run_shell_command$"`) || !strings.Contains(string(data), `"BeforeTool"`) {
+		t.Fatalf("settings.json = %s %v", data, err)
+	}
+	if out, err = execute(t, "", "uninstall", "--gemini"); err != nil || !strings.Contains(out, "Removed") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+	if out, err = execute(t, "", "uninstall", "--gemini"); err != nil || !strings.Contains(out, "No whatdies hook") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+}
+
+func TestInstallGeminiRefusesAHookThatWouldNotBlock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("GEMINI_CLI_HOME", home)
+	verifyGemini = func(context.Context, string) error { return errors.New("under bash -c the hook did not deny") }
+	defer func() { verifyGemini = install.VerifyGemini }()
+	if _, err := execute(t, "", "install", "--gemini"); err == nil || !strings.Contains(err.Error(), "not installed") {
+		t.Fatalf("err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".gemini", "settings.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("settings.json was written: %v", err)
+	}
+}
+
+// Under Gemini CLI every outcome but no decision is one deny object on stdout and
+// exit 2, mistakes in the hook command included, since Gemini runs the command on exit 1.
+func TestHookSpeaksGeminiWhenAsked(t *testing.T) {
+	gemini := func(command string) string {
+		return `{"hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":` + jsonString(command) + `},"cwd":"/w"}`
+	}
+	cases := []struct {
+		name, in string
+		args     []string
+		want     string
+	}{
+		{"deny", gemini("terraform destroy"), nil, "without a saved plan"},
+		{"ask", gemini("helm uninstall x --kubeconfig k"), nil, "a Gemini CLI hook cannot be relied on to ask"},
+		{"bad event", "nope", nil, "could not decode"},
+		{"both agents", gemini("ls"), []string{"--codex"}, "both --codex and --gemini"},
+		{"an argument", gemini("ls"), []string{"extra"}, "unknown command"},
+	}
+	for _, c := range cases {
+		var stdout, stderr bytes.Buffer
+		err := executeTo(&stdout, &stderr, c.in, append([]string{"hook", "--gemini"}, c.args...)...)
+		var got map[string]string
+		if code(err) != 2 || stderr.Len() != 0 || json.Unmarshal(stdout.Bytes(), &got) != nil {
+			t.Errorf("%s: code=%d stdout=%q stderr=%q", c.name, code(err), stdout.String(), stderr.String())
+			continue
+		}
+		if got["decision"] != "deny" || !strings.Contains(got["reason"], c.want) || got["systemMessage"] == "" {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+	for _, in := range []string{gemini("ls"), `{"tool_name":"Bash","cwd":"/w","tool_input":{"command":"terraform destroy"}}`} {
+		var stdout, stderr bytes.Buffer
+		if err := executeTo(&stdout, &stderr, in, "hook", "--gemini"); err != nil || stdout.Len()+stderr.Len() != 0 {
+			t.Errorf("%s: err=%v stdout=%q stderr=%q", in, err, stdout.String(), stderr.String())
+		}
+	}
+	// A Claude Code entry that `gemini hooks migrate` copied runs hook without --gemini.
+	var stdout, stderr bytes.Buffer
+	var got map[string]string
+	if err := executeTo(&stdout, &stderr, gemini("terraform destroy"), "hook"); code(err) != 2 || json.Unmarshal(stdout.Bytes(), &got) != nil || got["decision"] != "deny" {
+		t.Errorf("migrated entry: code=%d stdout=%q stderr=%q", code(err), stdout.String(), stderr.String())
+	}
+	// Claude Code and Codex keep cobra's error, which their installed commands turn into a block.
+	for _, args := range [][]string{{"hook", "extra"}, {"hook", "--codex", "extra"}} {
+		if _, err := execute(t, gemini("ls"), args...); err == nil || code(err) != 0 || !strings.Contains(err.Error(), "unknown command") {
+			t.Errorf("%v: err=%v", args, err)
+		}
+	}
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

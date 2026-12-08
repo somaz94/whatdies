@@ -29,7 +29,7 @@ DENY
   replaces aws_db_instance.main (aws_db_instance holds data)
 ```
 
-whatdies is a single Go binary that runs as a `PreToolUse` hook for [Claude Code](https://code.claude.com/docs/en/hooks) or [Codex](https://learn.chatgpt.com/docs/hooks). It needs no API key and sends nothing anywhere: it reads your saved Terraform plan and asks your own `kubectl` read-only questions.
+whatdies is a single Go binary that runs as a pre-tool hook for [Claude Code](https://code.claude.com/docs/en/hooks), [Codex](https://learn.chatgpt.com/docs/hooks) or [Gemini CLI](https://geminicli.com/docs/hooks/). It needs no API key and sends nothing anywhere: it reads your saved Terraform plan and asks your own `kubectl` read-only questions.
 
 <br/>
 
@@ -49,6 +49,8 @@ whatdies install --claude
 `install` adds one hook to `~/.claude/settings.json`, keeping everything else in the file and a backup beside it. Use `--project` for `./.claude/settings.json`, and `whatdies uninstall --claude` to remove it.
 
 For Codex, `whatdies install --codex` adds it to `~/.codex/hooks.json` (or `$CODEX_HOME`, or `./.codex/hooks.json` with `--project`). Before writing anything, it runs the hook through your shell, plainly and as a login shell, and refuses if a startup file would stop it from blocking. Codex runs a new hook only after you trust it in `/hooks`, and skips it until then; `whatdies uninstall --codex` removes it, and Windows is not supported for Codex yet. A Codex hook cannot ask, since Codex runs a command whose hook answers ask, so there every ask becomes a deny and the agent is told to let you run the command yourself.
+
+For Gemini CLI, `whatdies install --gemini` adds it under `hooks.BeforeTool` in `~/.gemini/settings.json` (`$GEMINI_CLI_HOME/.gemini/settings.json` when that is set, or `./.gemini/settings.json` with `--project`). Before writing anything, it runs the hook through `bash -c`, as Gemini CLI does, and refuses if the file `$BASH_ENV` names would stop it from blocking or make it print. A settings file with comments is refused rather than rewritten without them. `whatdies uninstall --gemini` removes it, and Windows is not supported for Gemini CLI yet. Gemini CLI turns an ask into a prompt only in an interactive session, so there too every ask becomes a deny and the agent is told to let you run the command yourself.
 
 If the binary moves or is deleted, every shell command is blocked until you reinstall or remove the hook. That is on purpose: a hook that fails open is not a guard.
 
@@ -79,7 +81,7 @@ In a terminal it colours the verdict and wraps long lines; `--color never` turns
 
 It never answers `allow`. It can only add friction, so your normal permission rules still apply to everything it lets through.
 
-Claude Code's `bypassPermissions` mode does not switch it off: in a headless run under that mode, both a deny and an ask stopped the command. An ask in an interactive session under that mode has not been tested.
+Claude Code's `bypassPermissions` mode does not switch it off: in a headless run under that mode, both a deny and an ask stopped the command. An ask in an interactive session under that mode has not been tested. In Gemini CLI, YOLO mode and allow rules do not skip a deny either.
 
 <br/>
 
@@ -106,13 +108,18 @@ This is a seatbelt for a mistaken agent, not a sandbox. It does not stop an agen
 - **A plan format whatdies does not know weakens deny to ask.** It decodes the saved plan itself, so no terraform or provider binary runs before you approve. Anything in the file it does not recognise, such as a field a newer Terraform adds, makes the verdict ask rather than a guess.
 - **A plan file can be swapped** between the check and your approval of the prompt.
 - **The list of resource types that hold data is a judgement call.** It lives in [`stateful.yaml`](internal/registry/stateful.yaml), and a type missing from it still gets ask.
+- **Under Codex and Gemini CLI, a hook that times out lets the command run.** Neither has a setting that blocks on a failed hook. The installed command turns a crash or a missing binary into a block, and whatdies stops itself well before the timeout, but the agent killing it cannot be caught.
 - **Codex gives whatdies less to hold on to.**
-  - A hook that times out lets the command run, since Codex has no setting that blocks on a failed hook. The installed command turns a crash or a missing binary into a block, and whatdies stops itself well before the timeout, but Codex killing it cannot be caught.
   - Input typed into a session that is already open, such as `bash`, `python3` or `ssh host` started with a terminal, reaches no hook.
   - The agent can pick the shell a command runs in, which the hook is not told; whatdies reads the command as bash.
   - In a remote Codex environment the hook still runs on your machine, so plan files and the kube context it reads are local ones.
   - Another hook that rewrites the command can change it after whatdies has checked it.
-- **Claude Code and Codex only so far.** Gemini CLI, `helm upgrade` analysis and OpenTofu plans are planned. Codex support is checked against Codex's documented hook rules and its source, not yet with a live Codex agent.
+- **Gemini CLI has gaps of its own.**
+  - In a folder Gemini CLI does not trust, it runs no hooks from its settings files at all, your own included, so whatdies does not run there either.
+  - A trusted repository's own `.gemini/settings.json` can turn every hook off with `hooksConfig.enabled: false`, or this one by listing `whatdies` in `hooksConfig.disabled`.
+  - Commands you run yourself with `!` in the prompt, and `!{...}` in a custom command, reach no hook.
+  - Another hook that rewrites `tool_input` can change the command after whatdies has checked it.
+- **Claude Code, Codex and Gemini CLI only.** `helm upgrade` is judged by its verb alone and OpenTofu plans are not read (see [docs/verdicts.md](docs/verdicts.md)). Codex support is checked against Codex's documented hook rules and its source, and Gemini CLI support against Gemini CLI's source and hook rules, neither yet with a live agent.
 
 <br/>
 

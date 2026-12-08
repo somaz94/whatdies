@@ -1,4 +1,5 @@
-// Package install adds and removes the hook in a Claude Code settings file or a Codex hooks.json.
+// Package install adds and removes the hook in a Claude Code settings file, a Codex
+// hooks.json or a Gemini CLI settings file.
 package install
 
 import (
@@ -11,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 )
 
 const (
@@ -23,6 +26,14 @@ const (
 	// codexTimeout leaves room for the user's shell to start, which counts against it,
 	// since a Codex hook that times out lets the command run.
 	codexTimeout = 120
+	// geminiTimeout is in milliseconds, Gemini CLI's own default and well above
+	// hook.Deadline, since a Gemini CLI hook that times out lets the command run.
+	geminiTimeout = 60000
+)
+
+const (
+	preToolUse = "PreToolUse"
+	beforeTool = "BeforeTool"
 )
 
 // HookCommand returns the Claude Code command to install. A hook that crashes or whose
@@ -42,6 +53,28 @@ func CodexHookCommand(binary string) (string, error) {
 	// Exit 2 is whatdies blocking, but the line still goes out: Codex needs stderr.
 	inner := fmt.Sprintf(`"%s" hook --codex || { if [ $? -eq 2 ]; then echo "whatdies: the command did not run." >&2; else echo "whatdies hook failed, so the command was blocked. Reinstall it, or remove its PreToolUse entry from your Codex hooks.json." >&2; fi; exit 2; }`, binary)
 	return "/bin/sh -c '" + inner + "' " + marker, nil
+}
+
+// geminiFailure is the deny printed when whatdies gives no answer of its own, with its exit
+// code for each %s. It is a printf format inside single quotes: no single quote or backslash.
+const geminiFailure = `{"decision":"deny",` +
+	`"reason":"Blocked by the whatdies safety hook. The command did not run, because the hook failed (exit %s) before it could check it. ` +
+	`Do not retry it in another form. Tell the user to reinstall whatdies or remove its BeforeTool entry from the Gemini CLI settings.",` +
+	`"systemMessage":"whatdies hook failed (exit %s), so the command was blocked. Reinstall it, or remove its BeforeTool entry from your Gemini CLI settings."}`
+
+// GeminiHookCommand returns the command Gemini CLI runs with bash -c. Gemini runs the
+// tool on exit 2 with no output, so whatdies' answer passes through only as a block
+// (exit 2 with output) or silence (exit 0), and anything else prints a deny.
+func GeminiHookCommand(binary string) (string, error) {
+	if strings.Contains(binary, "$") {
+		return "", fmt.Errorf("the path %q holds a $, which Gemini CLI may replace in the hook command before bash reads it", binary)
+	}
+	// __whatdies_ names only: Gemini CLI fills other $NAMEs in settings from its environment and .env files.
+	// || rather than ;, so that a set -e in $BASH_ENV cannot exit before the deny.
+	return fmt.Sprintf(`__whatdies_rc=0; __whatdies_out=$(%s hook --gemini) || __whatdies_rc=$?; `+
+		`if [ "$__whatdies_rc" -eq 0 ] && [ -z "$__whatdies_out" ]; then exit 0; fi; `+
+		`if [ "$__whatdies_rc" -eq 2 ] && [ -n "$__whatdies_out" ]; then printf '%%s\n' "$__whatdies_out"; exit 2; fi; `+
+		`printf '%s\n' "$__whatdies_rc" "$__whatdies_rc"; exit 2 %s`, quote(binary), geminiFailure, marker), nil
 }
 
 func quote(s string) string {
@@ -67,16 +100,23 @@ func parseObject(raw []byte) (object, error) {
 		return nil, errors.New("expected a JSON object")
 	}
 	var out object
+	seen := map[string]bool{}
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
 			return nil, err
 		}
+		name := key.(string)
+		// The agents' JSON.parse keeps the last of two equal keys, while get and set edit the first.
+		if seen[name] {
+			return nil, fmt.Errorf("the key %q appears twice", name)
+		}
+		seen[name] = true
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
 			return nil, err
 		}
-		out = append(out, member{key.(string), value})
+		out = append(out, member{name, value})
 	}
 	if _, err := dec.Token(); err != nil {
 		return nil, err
@@ -148,15 +188,15 @@ func marshal(v any) ([]byte, error) {
 	return bytes.TrimRight(b.Bytes(), "\n"), nil
 }
 
-// withoutOurs drops our hooks from a PreToolUse list, keeping anything else that
+// withoutOurs drops our hooks from an event's list, keeping anything else that
 // shares an entry with them.
-func withoutOurs(entries []json.RawMessage) ([]json.RawMessage, bool, error) {
+func withoutOurs(event string, entries []json.RawMessage) ([]json.RawMessage, bool, error) {
 	out := make([]json.RawMessage, 0, len(entries))
 	removed := false
 	for _, raw := range entries {
 		entry, err := parseObject(raw)
 		if err != nil {
-			return nil, false, fmt.Errorf("a PreToolUse entry is not an object: %w", err)
+			return nil, false, fmt.Errorf("a %s entry is not an object: %w", event, err)
 		}
 		list, ok := entry.get("hooks")
 		if !ok {
@@ -165,7 +205,7 @@ func withoutOurs(entries []json.RawMessage) ([]json.RawMessage, bool, error) {
 		}
 		var hooks []json.RawMessage
 		if err := json.Unmarshal(list, &hooks); err != nil {
-			return nil, false, fmt.Errorf("a PreToolUse entry has invalid hooks: %w", err)
+			return nil, false, fmt.Errorf("a %s entry has invalid hooks: %w", event, err)
 		}
 		kept := hooks[:0:0]
 		for _, h := range hooks {
@@ -193,7 +233,7 @@ func withoutOurs(entries []json.RawMessage) ([]json.RawMessage, bool, error) {
 	return out, removed, nil
 }
 
-func load(path string) (object, []json.RawMessage, object, error) {
+func load(path, event string) (object, []json.RawMessage, object, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil, err
@@ -212,23 +252,23 @@ func load(path string) (object, []json.RawMessage, object, error) {
 		}
 	}
 	var entries []json.RawMessage
-	if value, ok := hooks.get("PreToolUse"); ok {
+	if value, ok := hooks.get(event); ok {
 		if err := json.Unmarshal(value, &entries); err != nil {
-			return nil, nil, nil, fmt.Errorf("%s: hooks.PreToolUse: %w", path, err)
+			return nil, nil, nil, fmt.Errorf("%s: hooks.%s: %w", path, event, err)
 		}
 	}
 	return top, entries, hooks, nil
 }
 
-func save(path string, top, hooks object, entries []json.RawMessage) error {
+func save(path, event string, top, hooks object, entries []json.RawMessage) error {
 	if len(entries) > 0 {
 		value, err := marshal(entries)
 		if err != nil {
 			return err
 		}
-		hooks = hooks.set("PreToolUse", value)
+		hooks = hooks.set(event, value)
 	} else {
-		hooks = hooks.without("PreToolUse")
+		hooks = hooks.without(event)
 	}
 	if len(hooks) > 0 {
 		value, err := marshal(hooks)
@@ -309,7 +349,7 @@ func backup(path string) error {
 
 // Install adds the hook to the Claude Code settings file at path, replacing any earlier one.
 func Install(path, binary string) error {
-	return add(path, map[string]any{
+	return add(path, preToolUse, nil, map[string]any{
 		"matcher": matcher,
 		"hooks": []map[string]any{{
 			"type":      "command",
@@ -327,7 +367,7 @@ func InstallCodex(path, binary string) error {
 	if err != nil {
 		return err
 	}
-	return add(path, map[string]any{
+	return add(path, preToolUse, nil, map[string]any{
 		"matcher": "^Bash$",
 		"hooks": []map[string]any{{
 			"type":          "command",
@@ -338,12 +378,62 @@ func InstallCodex(path, binary string) error {
 	})
 }
 
-func add(path string, ours map[string]any) error {
-	top, entries, hooks, err := load(path)
+// InstallGemini adds the hook to the Gemini CLI settings file at path, replacing any
+// earlier one. Gemini CLI has no onFailure setting: the command itself turns a failure into a deny.
+func InstallGemini(path, binary string) error {
+	command, err := GeminiHookCommand(binary)
 	if err != nil {
 		return err
 	}
-	entries, _, err = withoutOurs(entries)
+	return add(path, beforeTool, geminiSkips, map[string]any{
+		"matcher": "^run_shell_command$",
+		"hooks": []map[string]any{{
+			"type":    "command",
+			"command": command,
+			"name":    "whatdies",
+			"timeout": geminiTimeout,
+		}},
+	})
+}
+
+// geminiSkips explains why Gemini CLI would never run the hook under these settings.
+func geminiSkips(top object) error {
+	raw, ok := top.get("hooksConfig")
+	if !ok {
+		return nil
+	}
+	config, err := parseObject(raw)
+	if err != nil {
+		return fmt.Errorf("hooksConfig: %w", err)
+	}
+	if enabled, ok := config.get("enabled"); ok && bytes.Equal(bytes.TrimSpace(enabled), []byte("false")) {
+		return errors.New("hooksConfig.enabled is false, so Gemini CLI runs no hooks at all. Set it to true or remove it first")
+	}
+	if list, ok := config.get("disabled"); ok {
+		var names []string
+		if err := json.Unmarshal(list, &names); err != nil {
+			return fmt.Errorf("hooksConfig.disabled: %w", err)
+		}
+		if slices.Contains(names, "whatdies") {
+			return errors.New("hooksConfig.disabled lists whatdies, so Gemini CLI would never run this hook. " +
+				"Remove it from that list first, or, if the hook is already installed, run /hooks enable whatdies in Gemini CLI")
+		}
+	}
+	return nil
+}
+
+// add replaces our entry under event, after refuse, if given, has found nothing wrong with the file.
+func add(path, event string, refuse func(object) error, ours map[string]any) error {
+	top, entries, hooks, err := load(path, event)
+	if err != nil {
+		return err
+	}
+	if refuse != nil {
+		if err := refuse(top); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	entries, _, err = withoutOurs(event, entries)
 	if err != nil {
 		return err
 	}
@@ -351,20 +441,25 @@ func add(path string, ours map[string]any) error {
 	if err != nil {
 		return err
 	}
-	return save(path, top, hooks, append(entries, entry))
+	return save(path, event, top, hooks, append(entries, entry))
 }
 
-// Uninstall removes the hook and reports whether one was present.
-func Uninstall(path string) (bool, error) {
-	top, entries, hooks, err := load(path)
+// Uninstall removes the hook from a Claude Code or Codex file and reports whether one was present.
+func Uninstall(path string) (bool, error) { return uninstall(path, preToolUse) }
+
+// UninstallGemini removes the hook from a Gemini CLI settings file and reports whether one was present.
+func UninstallGemini(path string) (bool, error) { return uninstall(path, beforeTool) }
+
+func uninstall(path, event string) (bool, error) {
+	top, entries, hooks, err := load(path, event)
 	if err != nil {
 		return false, err
 	}
-	entries, removed, err := withoutOurs(entries)
+	entries, removed, err := withoutOurs(event, entries)
 	if err != nil || !removed {
 		return false, err
 	}
-	return true, save(path, top, hooks, entries)
+	return true, save(path, event, top, hooks, entries)
 }
 
 // VerifyCodex runs command the way Codex may, with shell both plainly and as a login
@@ -392,4 +487,94 @@ func VerifyCodex(ctx context.Context, command, shell string) error {
 		}
 	}
 	return nil
+}
+
+// verifyWaitDelay bounds how long VerifyGemini waits for the hook's output to close once
+// bash has exited; tests shorten it.
+var verifyWaitDelay = 5 * time.Second
+
+// VerifyGemini runs command as Gemini CLI does, with bash -c from an empty directory, on
+// a command whatdies always denies and on one it leaves alone. A $BASH_ENV file that
+// exits or prints would make Gemini run what the hook meant to stop, or read its output
+// as the hook's answer to every command.
+func VerifyGemini(ctx context.Context, command string) error {
+	dir, err := os.MkdirTemp("", "whatdies-verify-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	hint := ""
+	if file := os.Getenv("BASH_ENV"); file != "" {
+		hint = fmt.Sprintf(". bash reads %s ($BASH_ENV) first", file)
+	}
+	// ls first: output from $BASH_ENV shows there, and would also spoil the deny check.
+	for _, c := range []struct {
+		command string
+		deny    bool
+	}{{"ls", false}, {"terraform destroy", true}} {
+		event, err := json.Marshal(map[string]any{
+			"hook_event_name": "BeforeTool",
+			"tool_name":       "run_shell_command",
+			"tool_input":      map[string]string{"command": c.command},
+			"cwd":             dir,
+		})
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, "bash", "-c", command)
+		cmd.Dir, cmd.Stdin, cmd.WaitDelay = dir, bytes.NewReader(event), verifyWaitDelay
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		code := 0
+		if err := cmd.Run(); err != nil {
+			var exit *exec.ExitError
+			switch {
+			case errors.Is(err, exec.ErrWaitDelay):
+				return fmt.Errorf("under bash -c a process the hook started kept its output open after it exited, so Gemini CLI would wait out the hook's timeout and run the command%s", hint)
+			case errors.As(err, &exit):
+				code = exit.ExitCode()
+			default:
+				return fmt.Errorf("bash, which Gemini CLI runs hooks with, did not start: %w", err)
+			}
+		}
+		decision, fromJSON := geminiReads(code, stdout.String(), stderr.String())
+		out := strings.TrimSpace(stdout.String() + stderr.String())
+		switch {
+		case !c.deny && (code != 0 || out != ""):
+			return fmt.Errorf("under bash -c the hook exited %d and printed %.120q for %q, which it leaves alone, and Gemini CLI would take that as its answer to every command%s", code, out, c.command, hint)
+		case c.deny && (code != 2 || !fromJSON || decision != "deny"):
+			return fmt.Errorf("under bash -c the hook gave no deny Gemini CLI could read for %q, which it always denies (exit %d, output %.120q)%s", c.command, code, out, hint)
+		}
+	}
+	return nil
+}
+
+// geminiReads returns the decision Gemini CLI takes from a hook's result and whether it came
+// from JSON. It mirrors executeCommandHook in google-gemini/gemini-cli
+// packages/core/src/hooks/hookRunner.ts as read on 2026-12-08: no output decides nothing, even
+// on exit 2; a JSON object decides whatever the exit code; other text allows on exit 0 or 1
+// and denies on any other code.
+func geminiReads(code int, stdout, stderr string) (string, bool) {
+	text := strings.TrimSpace(stdout)
+	if text == "" {
+		text = strings.TrimSpace(stderr)
+	}
+	if text == "" {
+		return "", false
+	}
+	var parsed any
+	err := json.Unmarshal([]byte(text), &parsed)
+	if s, ok := parsed.(string); err == nil && ok {
+		err = json.Unmarshal([]byte(s), &parsed)
+	}
+	if err != nil {
+		// A process killed by a signal has no code, which Gemini reads as 0.
+		if code == 0 || code == 1 || code == -1 {
+			return "allow", false
+		}
+		return "deny", false
+	}
+	object, _ := parsed.(map[string]any)
+	decision, _ := object["decision"].(string)
+	return decision, true
 }

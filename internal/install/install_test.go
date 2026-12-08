@@ -159,6 +159,9 @@ func TestBrokenSettingsAreRefusedAndUntouched(t *testing.T) {
 	for _, text := range []string{
 		`not json`, `[]`, `{"a":`, `{"hooks": []}`, `{"hooks": {"PreToolUse": {}}}`,
 		`{"hooks": {"PreToolUse": [1]}}`, `{"hooks": {"PreToolUse": [{"hooks": 1}]}}`,
+		`{"hooks": {}, "hooks": {"AfterTool": []}}`, `{"a": 1, "a": 2}`,
+		`{"hooks": {"PreToolUse": [], "PreToolUse": []}}`,
+		`{"hooks": {"PreToolUse": [{"matcher": "a", "matcher": "b", "hooks": []}]}}`,
 	} {
 		path := settings(t, text)
 		if err := Install(path, bin); err == nil {
@@ -239,7 +242,7 @@ func TestUnreadablePathFails(t *testing.T) {
 }
 
 func TestSettingsThatAreNotOneJSONObject(t *testing.T) {
-	for _, raw := range []string{`{1:2}`, `{"a":}`, `{"a":1`, `{"a":1} trailing`, `{} {}`, `[]`, ``} {
+	for _, raw := range []string{`{1:2}`, `{"a":}`, `{"a":1`, `{"a":1} trailing`, `{} {}`, `[]`, ``, `{"a":1,"a":2}`, `{"a":1,"\u0061":2}`} {
 		if _, err := parseObject([]byte(raw)); err == nil {
 			t.Errorf("%q: want an error", raw)
 		}

@@ -3,7 +3,7 @@
 How whatdies reaches each decision. There are three outcomes, and the strictest one across all the steps of a command line wins:
 
 - **Deny**: the command does not run, and the agent is told what to do instead.
-- **Ask**: Claude Code prompts you. Codex cannot ask, so there an ask is sent as a deny (see "When a check fails"). In a headless run (`claude -p`) an ask is refused, with the reason passed to the agent, and that held under `bypassPermissions` too.
+- **Ask**: Claude Code prompts you. Codex cannot ask, and Gemini CLI can only in an interactive session, so under both an ask is sent as a deny (see [When a check fails](#when-a-check-fails)). In a headless run (`claude -p`) an ask is refused, with the reason passed to the agent, and that held under `bypassPermissions` too.
 - **No decision**: your normal permission rules apply.
 
 <br/>
@@ -112,14 +112,16 @@ Helm keeps each revision in a Secret of the release's namespace, which `kubectl 
 
 ## When a check fails
 
-Claude Code and Codex both let a command run when its hook times out, crashes or cannot start. whatdies closes each of those:
+Claude Code, Codex and Gemini CLI all let a command run when its hook times out, crashes or cannot start. whatdies closes each of those:
 
 | Failure | Handling |
 |---|---|
 | A lookup hangs | Each probe has a timeout, the whole check has a deadline shorter than the hook's, and the verdict is ask |
 | A lookup fails: no credentials, forbidden, unreachable | Ask, with the error |
 | A bug in whatdies | The panic is recovered, and the verdict is ask |
-| The process dies anyway, or the binary is gone | The installed command ends in `exit 2` with a reason on stderr, which blocks |
-| The hook itself times out | Claude Code: `onFailure: block` in the installed entry. Codex has no such setting, so the command runs |
+| The process dies anyway, or the binary is gone | The installed command ends in `exit 2` with a reason, on stderr for Claude Code and Codex and as a deny on stdout for Gemini CLI, which blocks |
+| The hook itself times out | Claude Code: `onFailure: block` in the installed entry. Codex and Gemini CLI have no such setting, so the command runs |
 
 Codex blocks only on a deny or on exit 2 with a reason on stderr, and treats every other result, including ask, as a failed hook and runs the command. So under Codex an ask is sent as a deny, and a deny is sent as its reason on stderr with exit 2 rather than as JSON on stdout, which a shell startup file that prints would break. The installed command is run through `/bin/sh` whatever the user's shell is, with nothing in it that fish would read differently, and its timeout is long enough for a slow shell to start. A Codex hook that has not been trusted in `/hooks` is skipped.
+
+Gemini CLI reads a hook's stdout, or its stderr when stdout is empty. It takes the decision of a JSON object whatever the exit code, lets other text through on exit 0 or 1 and blocks on any other code, and runs the command when there is no output at all, exit 2 included. So under Gemini CLI a deny is one JSON object on stdout with exit 2: a file named by `$BASH_ENV` that prints first breaks the JSON, and the exit code still blocks. An ask is sent as a deny, since Gemini CLI turns an ask into a prompt only in an interactive session, older releases run the command, and a run without a terminal may wait for an answer. Every failure whatdies can see, conflicting flags or a stray argument in the hook command included, is answered with that deny, because the exit code 1 of an ordinary error lets the command run. Gemini CLI runs the installed command with `bash -c`. The command passes whatdies' answer on only when it is a block or silence, and prints a deny of its own when whatdies is missing, crashes or exits any other way. Gemini CLI counts any exit other than 0 as a failed hook, so it also reports each block as a hook failure. In a folder Gemini CLI does not trust, no hook from its settings runs.
