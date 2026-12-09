@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.0](https://github.com/somaz94/whatdies/compare/v0.3.0...v0.4.0) (2026-12-09)
+
+### Features
+
+- support Gemini CLI, where an ask becomes a deny, and refuse settings with duplicate keys for every agent ([b610ca7](https://github.com/somaz94/whatdies/commit/b610ca7fad205c9fac10a4536af54cd89859a0f7))
+
+### Documentation
+
+- name every kubectl call, note PowerShell is read as bash and add related projects ([4ad8c69](https://github.com/somaz94/whatdies/commit/4ad8c698532643f18d1c3c62f79d311f7f5a71ea))
+
+### Chores
+
+- **deps:** bump golang.org/x/term (#1) ([#1](https://github.com/somaz94/whatdies/pull/1)) ([7713415](https://github.com/somaz94/whatdies/commit/7713415092d9f580440be788c1738d7cf68ce168))
+- allowlist the git-cliff author line in CHANGELOG.md for the sensitive scan ([e8a588b](https://github.com/somaz94/whatdies/commit/e8a588b6027171475f521dd5d59124404d76d2d5))
+
+### Contributors
+
+- somaz
+
+<br/>
+
 ## [v0.3.0](https://github.com/somaz94/whatdies/compare/v0.2.0...v0.3.0) (2026-11-06)
 
 ### Features
