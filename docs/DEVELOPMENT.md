@@ -32,6 +32,8 @@ make cover-html      # Open coverage report in browser
 make cover-check     # Fail below the minimum set in the Makefile
 ```
 
+Unit tests pass on defects that only a real agent run exposes (an injected probe argument, a message read as tool output, a plan path that cannot be written, an environment variable that blocks a verdict). After changing verdict logic, also run `make demo` and one real agent session in the default permission mode (Decided 2026-11-05).
+
 <br/>
 
 ## Code Quality
